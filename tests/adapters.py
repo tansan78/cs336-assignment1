@@ -9,6 +9,8 @@ import torch
 from jaxtyping import Bool, Float, Int
 from torch import Tensor
 
+from tests.config import get_config
+from tests.flash_attention_multihead_triton import TritonFlashAttention
 import einops
 import regex as re
 import logging
@@ -185,12 +187,16 @@ def run_multihead_self_attention(
                          '... sequence_length (num_heads d_v) -> ... num_heads sequence_length d_v', num_heads=num_heads)
     
     seq_len = Q.shape[-2]
-    mask = torch.triu(
-        torch.ones((*Q.shape[:-1], seq_len), dtype=torch.bool, device=in_features.device))\
-            .transpose(-1, -2)
-
-    # ... num_heads sequence_length d_v
-    sdpa = run_scaled_dot_product_attention(Q, K, V, mask)
+    if get_config().pipeline_config.use_sdpa_kernel:
+       print("use custom kernel SDPA")
+       sdpa = TritonFlashAttention(Q, K, V, is_causual=True)
+    else:
+        print("use python SDPA")
+        mask = torch.triu(
+            torch.ones((*Q.shape[:-1], seq_len), dtype=torch.bool, device=in_features.device))\
+                .transpose(-1, -2)
+        # ... num_heads sequence_length d_v
+        sdpa = run_scaled_dot_product_attention(Q, K, V, mask)
 
     # ...  sequence_length num_heads d_v
     mha = einops.rearrange(sdpa, '... num_heads sequence_length d_v -> ... sequence_length (num_heads d_v)', num_heads=num_heads)
@@ -259,9 +265,17 @@ def run_multihead_self_attention_with_rope(
 
     # ... num_heads sequence_length d_v
     d_k = Q.shape[-1]
-    Q_with_rope = run_rope(d_k, theta, max_seq_len, Q, token_positions)
-    K_with_rope = run_rope(d_k, theta, max_seq_len, K, token_positions)
-    sdpa = run_scaled_dot_product_attention(Q_with_rope, K_with_rope, V, mask)
+    Q_with_rope = run_rope(d_k, theta, max_seq_len, Q, token_positions).to(torch.bfloat16)
+    K_with_rope = run_rope(d_k, theta, max_seq_len, K, token_positions).to(torch.bfloat16)
+
+    if get_config().pipeline_config.use_sdpa_kernel:
+        sdpa = TritonFlashAttention.apply(Q_with_rope, K_with_rope, V, is_causual=True)
+    else:
+        mask = torch.triu(
+            torch.ones((*Q.shape[:-1], seq_len), dtype=torch.bool, device=in_features.device))\
+                .transpose(-1, -2)
+        # ... num_heads sequence_length d_v
+        sdpa = run_scaled_dot_product_attention(Q_with_rope, K_with_rope, V, mask)
 
     # ...  sequence_length num_heads d_v
     mha = einops.rearrange(sdpa, '... num_heads sequence_length d_v -> ... sequence_length (num_heads d_v)', num_heads=num_heads)

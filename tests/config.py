@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from typing import Tuple
 
 
+
 @dataclass
 class TransformerConfig:
     d_model: int = 512
@@ -35,6 +36,8 @@ class PipelineConfig:
     loss_log_freq: int = 10
     checkpoint_freq: int = 100
 
+    use_sdpa_kernel: bool = True
+
 
 @dataclass
 class TrainingConfig:
@@ -43,3 +46,13 @@ class TrainingConfig:
     pipeline_config: PipelineConfig = field(default_factory=PipelineConfig)
     
 
+_global_config = None
+
+def get_config():
+    global _global_config
+    return _global_config
+
+def set_config(config):
+    global _global_config
+
+    _global_config = config

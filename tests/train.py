@@ -1,6 +1,6 @@
 
 from tests.adapters import *
-from tests.config import *
+from tests.config import TransformerConfig, OptimizerConfig, PipelineConfig, TrainingConfig, set_config
 from tests.model import *
 from tests.test_tokenizer import get_tokenizer_from_vocab_merges_path, VOCAB_PATH, MERGES_PATH
 
@@ -65,6 +65,8 @@ class TrainPipeline:
             with open(config_path, "w") as f:
                 json.dump(dataclasses.asdict(config), f, indent=2)
         
+        set_config(config)
+
         if test:
             config.model_config.num_layers = 2
             config.pipeline_config.loss_log_freq = 1
@@ -108,8 +110,8 @@ class TrainPipeline:
             schedule=torch.profiler.schedule(wait=100, warmup=3, active=5, repeat=1),
             on_trace_ready=torch.profiler.tensorboard_trace_handler(self.tb_dir),
             record_shapes=True,
-            profile_memory=True,
-            with_stack=True,
+            profile_memory=False,
+            with_stack=False,
         ) as prof:
             start_ts = time.time()
             examples = 0
@@ -159,14 +161,14 @@ class TrainPipeline:
 
     def train_step(self, step, in_indices, labels):
         amp_dtype = torch.bfloat16 if self.device == 'cuda' else torch.float32
-        with torch.profiler.record_function(f"## foward step {step} ##") and \
+        with torch.profiler.record_function(f"## forward step {step} ##"), \
             torch.autocast(device_type=self.device, dtype=amp_dtype):
             lm_output = self.model(in_indices)
         
         # zero'ed in optimizer
         # self.model.zero_grad()
 
-        with torch.profiler.record_function(f"## loss step {step} ##") and \
+        with torch.profiler.record_function(f"## loss step {step} ##"), \
             torch.autocast(device_type=self.device, dtype=amp_dtype):
             voc_size = lm_output.shape[-1]
             loss = run_cross_entropy(lm_output.reshape(-1, voc_size), labels.reshape(-1))
