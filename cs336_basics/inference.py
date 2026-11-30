@@ -1,8 +1,8 @@
 import torch
 
 from tests.adapters import *
-from tests.config import *
-from tests.model import *
+from cs336_basics.config import *
+from cs336_basics.model import *
 from tests.test_tokenizer import get_tokenizer_from_vocab_merges_path, VOCAB_PATH, MERGES_PATH
 
 

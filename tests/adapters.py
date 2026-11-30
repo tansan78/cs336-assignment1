@@ -9,8 +9,8 @@ import torch
 from jaxtyping import Bool, Float, Int
 from torch import Tensor
 
-from tests.config import get_config
-from tests.flash_attention_multihead_triton import TritonFlashAttention
+from cs336_basics.config import get_config
+# from cs336_basics.flash_attention_multihead_triton import TritonFlashAttention
 import einops
 import regex as re
 import logging
@@ -187,16 +187,11 @@ def run_multihead_self_attention(
                          '... sequence_length (num_heads d_v) -> ... num_heads sequence_length d_v', num_heads=num_heads)
     
     seq_len = Q.shape[-2]
-    if get_config().pipeline_config.use_sdpa_kernel:
-       print("use custom kernel SDPA")
-       sdpa = TritonFlashAttention(Q, K, V, is_causual=True)
-    else:
-        print("use python SDPA")
-        mask = torch.triu(
-            torch.ones((*Q.shape[:-1], seq_len), dtype=torch.bool, device=in_features.device))\
-                .transpose(-1, -2)
-        # ... num_heads sequence_length d_v
-        sdpa = run_scaled_dot_product_attention(Q, K, V, mask)
+    mask = torch.triu(
+        torch.ones((*Q.shape[:-1], seq_len), dtype=torch.bool, device=in_features.device))\
+            .transpose(-1, -2)
+    # ... num_heads sequence_length d_v
+    sdpa = run_scaled_dot_product_attention(Q, K, V, mask)
 
     # ...  sequence_length num_heads d_v
     mha = einops.rearrange(sdpa, '... num_heads sequence_length d_v -> ... sequence_length (num_heads d_v)', num_heads=num_heads)
@@ -265,17 +260,14 @@ def run_multihead_self_attention_with_rope(
 
     # ... num_heads sequence_length d_v
     d_k = Q.shape[-1]
-    Q_with_rope = run_rope(d_k, theta, max_seq_len, Q, token_positions).to(torch.bfloat16)
-    K_with_rope = run_rope(d_k, theta, max_seq_len, K, token_positions).to(torch.bfloat16)
+    Q_with_rope = run_rope(d_k, theta, max_seq_len, Q, token_positions)
+    K_with_rope = run_rope(d_k, theta, max_seq_len, K, token_positions)
 
-    if get_config().pipeline_config.use_sdpa_kernel:
-        sdpa = TritonFlashAttention.apply(Q_with_rope, K_with_rope, V, is_causual=True)
-    else:
-        mask = torch.triu(
-            torch.ones((*Q.shape[:-1], seq_len), dtype=torch.bool, device=in_features.device))\
-                .transpose(-1, -2)
-        # ... num_heads sequence_length d_v
-        sdpa = run_scaled_dot_product_attention(Q_with_rope, K_with_rope, V, mask)
+    mask = torch.triu(
+        torch.ones((*Q.shape[:-1], seq_len), dtype=torch.bool, device=in_features.device))\
+            .transpose(-1, -2)
+    # ... num_heads sequence_length d_v
+    sdpa = run_scaled_dot_product_attention(Q_with_rope, K_with_rope, V, mask)
 
     # ...  sequence_length num_heads d_v
     mha = einops.rearrange(sdpa, '... num_heads sequence_length d_v -> ... sequence_length (num_heads d_v)', num_heads=num_heads)
@@ -307,10 +299,10 @@ def run_rope(
     """
     device = in_query_or_key.device
 
-    base = 1 / (theta ** (torch.arange(start=0, end=d_k, step=2, dtype=torch.float) / d_k))
+    base = 1 / (theta ** (torch.arange(start=0, end=d_k, step=2, dtype=torch.float32) / d_k))
     # (max_seq_len, d_k // 2)
     theta_matrix = torch.outer(
-        torch.arange(start=0, end=max_seq_len, step=1, dtype=torch.float),
+        torch.arange(start=0, end=max_seq_len, step=1, dtype=torch.float32),
         base
     ).to(device)
     cos = torch.cos(theta_matrix)
@@ -506,7 +498,6 @@ def run_transformer_lm(
     # print(in_indices.dtype, in_indices.shape)
     embs = embs_tbl[in_indices.to(torch.int)]
 
-
     for layer_idx in range(num_layers):
         layer_weights = {
             'attn.q_proj.weight': weights[f'layers.{layer_idx}.attn.q_proj.weight'],
@@ -521,7 +512,6 @@ def run_transformer_lm(
         }
         embs = run_transformer_block(d_model, num_heads, d_ff, context_length, rope_theta, layer_weights, embs)
     
-
     eps = 1e-5
     embs = run_rmsnorm(d_model, eps, weights['ln_final.weight'], embs)
 
@@ -714,9 +704,9 @@ class AdamWOptimizer(torch.optim.Optimizer):
 
                 state = self.state[p]
                 if 'm' not in state:
-                    state['m'] = torch.zeros(p.shape, device=p.device)
+                    state['m'] = torch.zeros_like(p, device=p.device)
                 if 'v' not in state:
-                    state['v'] = torch.zeros(p.shape, device=p.device)
+                    state['v'] = torch.zeros_like(p, device=p.device)
 
                 grad = p.grad.data
                 # state['m'] = beta1 * state['m'] + (1 - beta1) * grad

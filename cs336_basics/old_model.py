@@ -1,5 +1,6 @@
 import torch
-from tests.config import *
+from cs336_basics.config import *
+from cs336_basics.flash_attention_multihead_triton import TritonFlashAttention
 from tests.adapters import *
 
 class MyLLM(torch.nn.Module):

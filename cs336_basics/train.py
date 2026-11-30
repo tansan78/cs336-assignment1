@@ -1,21 +1,28 @@
 
-from tests.adapters import *
-from tests.config import TransformerConfig, OptimizerConfig, PipelineConfig, TrainingConfig, set_config
-from tests.model import *
-from tests.test_tokenizer import get_tokenizer_from_vocab_merges_path, VOCAB_PATH, MERGES_PATH
+from collections.abc import Iterable
 
+from cs336_basics.config import TransformerConfig, TrainingConfig, set_config, get_pg_reduce_comm, set_pg_streams
+from cs336_basics.fsdp import FSDPModule
+from cs336_basics.model import TransformerLM, ROPE
+from cs336_basics.optimizer import AdamWOptimizer
+from tests.test_tokenizer import get_tokenizer_from_vocab_merges_path, VOCAB_PATH, MERGES_PATH
+from tests.adapters import run_get_batch, run_cross_entropy, run_gradient_clipping, run_save_checkpoint
+
+import torch
+import torch .distributed as dist
 import numpy as np
 import time
 from pathlib import Path
 import logging
 import json
 import dataclasses
+import os
 
 
 class TrainPipeline:
     def __init__(self, 
                  config: TrainingConfig, 
-                 model: MyLLM, 
+                 model: TransformerLM, 
                  optimizer: AdamWOptimizer,
                  run_dir: str, 
                  run_id: int,
@@ -34,34 +41,25 @@ class TrainPipeline:
 
         self.scaler = torch.amp.GradScaler(self.device,enabled=True if device == 'cuda' else False)
 
+        self.loss_fn = run_cross_entropy
+        if config.pipeline_config.compile_model:
+            self.loss_fn = torch.compile(self.loss_fn)
+
     @classmethod
-    def create(cls, data_base_dir, run_id=None, test=False, device='cpu', tb_base_dir=None):
+    def create(cls, test=False, device='cpu', output_base_dir=None):
         tokenizer = get_tokenizer_from_vocab_merges_path(
             vocab_path=VOCAB_PATH,
             merges_path=MERGES_PATH,
             special_tokens=["<|endoftext|>"]
         )
 
-        if not run_id:
-            folder = Path(data_base_dir)
-            # List of Path objects for all subdirectories
-            run_ids = [int(p) for p in folder.iterdir() if p.is_dir() and p.name.isdigit()]
-            run_ids.append(0)
-            run_id = max(run_ids) + 1
-        run_dir = f"{data_base_dir}/run_{run_id}"
+        run_id = int(time.time())
+        run_dir = f"{output_base_dir}/run_{run_id}/{torch.distributed.get_rank()}"
 
         Path(run_dir).mkdir(parents=True, exist_ok=True)
         config_path = f"{run_dir}/config.json"
-        if Path(config_path).is_file():
-            with open(config_path, "r") as f:
-                config_dict = json.load(f)
-            config = TrainingConfig(
-                model_config=TransformerConfig(**config_dict['model_config']),
-                optimizer_config=OptimizerConfig(**config_dict.get('optimizer_config', {})),
-                pipeline_config=PipelineConfig(**config_dict.get('pipeline_config', {}))
-            )
-        else:
-            config = TrainingConfig(model_config=TransformerConfig(vocab_size=tokenizer.get_voc_size()))
+        config = TrainingConfig(model_config=TransformerConfig(vocab_size=tokenizer.get_voc_size()))
+        if not Path(config_path).is_file():
             with open(config_path, "w") as f:
                 json.dump(dataclasses.asdict(config), f, indent=2)
         
@@ -72,25 +70,32 @@ class TrainPipeline:
             config.pipeline_config.loss_log_freq = 1
         print(f"config: {config}")
 
-        model = MyLLM(config.model_config).to(device)
+        rope = ROPE(d_k=config.model_config.d_model // config.model_config.num_heads, 
+                    theta=config.model_config.rope_theta,
+                    max_seq_len=config.model_config.max_seq_len,
+                    device=device)
+        model = TransformerLM(config.model_config, rope).to(device)
+        model.init_params()
+
+        # use FSDP if needed
+        if config.pipeline_config.use_fsdp:
+            model = FSDPModule(model)
+            shard_mods = [layer for layer in model.module.layers]
+            model.shard(shard_mods)
+
+        if config.pipeline_config.compile_model and not config.pipeline_config.use_fsdp:
+            model = torch.compile(model)
+
         optimizer = AdamWOptimizer(model.parameters(),
                                    config.optimizer_config.betas, 
                                    config.optimizer_config.weight_decay,
-                                    lr=config.optimizer_config.lr,
-                                    eps=config.optimizer_config.eps)
+                                   lr=config.optimizer_config.lr,
+                                   eps=config.optimizer_config.eps)
     
-        # trace
-        if tb_base_dir:
-            tb_dir = f"{tb_base_dir}/{run_dir}"
-            os.makedirs(tb_dir, exist_ok=True)
-        else:
-            tb_dir = None
-
-        return cls(config, model, optimizer, run_dir, run_id, device, tb_dir=tb_dir)
+        return cls(config, model, optimizer, run_dir, run_id, device, tb_dir=run_dir)
         
     def before_training(self):
         ## TODO; load weights
-        self.model.init_params()
 
         assert (self.config.pipeline_config.ac_budget >= 0 and
                 self.config.pipeline_config.ac_budget <= 1.0), f"invalid ac budget: {self.config.pipeline_config.ac_budget}"
@@ -111,10 +116,13 @@ class TrainPipeline:
             on_trace_ready=torch.profiler.tensorboard_trace_handler(self.tb_dir),
             record_shapes=True,
             profile_memory=False,
-            with_stack=False,
+            with_stack=True,
         ) as prof:
-            start_ts = time.time()
+            start_event = torch.cuda.Event(enable_timing=True)
+            end_event = torch.cuda.Event(enable_timing=True)
+
             examples = 0
+            start_event.record()
             for step in range(steps):
                 if step == 0:
                     torch.cuda.memory._record_memory_history()
@@ -136,21 +144,25 @@ class TrainPipeline:
                     if step < 3:
                         torch.cuda.memory._dump_snapshot(f"{self.tb_dir}/oom_snapshot.pickle")
                     raise e
-                
-                examples += batch.shape[0]
 
+                prof.step()
+
+                # Stats
+                examples += batch.shape[0]
                 if step % self.config.pipeline_config.loss_log_freq == 0:
-                    qps = examples / (time.time() - start_ts)
-                    start_ts =  time.time()
+                    end_event.record()
+                    end_event.synchronize()
+                    latency_ms = start_event.elapsed_time(end_event)
+                    qps = 1000 * examples / latency_ms
+
+                    start_event.record()
                     examples = 0
 
                     loss_val = loss.item()
                     logging.info(f'{step=}: loss={loss_val}, qps={qps}')
                     history.append({'step': step, 'loss': loss_val, 'qps': qps})
                 
-                prof.step()
-
-                if step > 0 and (step % self.config.pipeline_config.loss_log_freq == 0):
+                if step > 0 and (step % self.config.pipeline_config.checkpoint_freq == 0):
                     ck_file = self.checkpoint(step)
 
                     history.append({'step': step, 'ck_file': ck_file, 'loss': loss.item()})
@@ -171,16 +183,27 @@ class TrainPipeline:
         with torch.profiler.record_function(f"## loss step {step} ##"), \
             torch.autocast(device_type=self.device, dtype=amp_dtype):
             voc_size = lm_output.shape[-1]
-            loss = run_cross_entropy(lm_output.reshape(-1, voc_size), labels.reshape(-1))
+            loss = self.loss_fn(lm_output.reshape(-1, voc_size), labels.reshape(-1))
         # print(loss.shape)
 
         with torch.profiler.record_function(f"## backward step {step} ##"):
             self.scaler.scale(loss).backward()
             # loss.backward()
 
+            if self.config.pipeline_config.use_fsdp:
+                self.model.finish_gradient_synchronization()
+
             self.scaler.unscale_(self.optimizer)
-            run_gradient_clipping(self.model.parameters(),
-                                max_l2_norm=self.config.pipeline_config.max_l2_norm)
+
+            if self.config.pipeline_config.use_fsdp:
+                l2_norm = self.model.compute_grad_l2_norm()
+                run_gradient_clipping_with_l2_norm(
+                    self.model.parameters(), 
+                    l2_norm,
+                    max_l2_norm=self.config.pipeline_config.max_l2_norm)
+            else:
+                run_gradient_clipping(self.model.parameters(),
+                                      max_l2_norm=self.config.pipeline_config.max_l2_norm)
 
         with torch.profiler.record_function(f"## optimizer step {step} ##"):
             # self.optimizer.step()
@@ -199,6 +222,61 @@ class TrainPipeline:
         run_save_checkpoint(self.model, self.optimizer, step, file_path)
 
         return file_path
+
+
+def run_gradient_clipping_with_l2_norm(parameters: Iterable[torch.nn.Parameter], l2_norm, max_l2_norm: float) -> None:
+    """Given a set of parameters, clip their combined gradients to have l2 norm at most max_l2_norm.
+
+    Args:
+        parameters (Iterable[torch.nn.Parameter]): collection of trainable parameters.
+        max_l2_norm (float): a positive value containing the maximum l2-norm.
+
+    The gradients of the parameters (parameter.grad) should be modified in-place.
+    """
+    eps = 1e-6
+    if l2_norm < max_l2_norm:
+        return
+
+    grads = [p.grad for p in parameters if p.grad is not None]
+    c = max_l2_norm / (l2_norm + eps)
+    with torch.no_grad():
+         torch._foreach_mul_(grads, c)
+
+
+def setup_pg(rank, world_size):
+    os.environ["MASTER_ADDR"] = "localhost"
+    os.environ["MASTER_PORT"] = "29500"
+    dist.init_process_group("nccl", rank=rank, world_size=world_size)
+
+    torch.cuda.set_device(rank)
+
+    all_ranks = list(range(world_size))
+    pg_prefetch_comm = dist.new_group(ranks=all_ranks, backend="nccl")
+    compute_stream = torch.cuda.current_stream('cuda')
+    prefetch_stream = torch.cuda.Stream(device='cuda')
+
+    set_pg_streams(pg_prefetch_comm, compute_stream, prefetch_stream)
+
+
+def start_process(rank, world_size):
+    print(f"CUDA Available: {torch.cuda.is_available()}")
+    print(f"Device Count: {torch.cuda.device_count()}")
+    
+    setup_pg(rank, world_size)
+    pipeline = TrainPipeline.create(test=False, 
+                                    device='cuda',
+                                    output_base_dir='/root/data_output/output')
+    pipeline.before_training()
+    pipeline.train(input_tokenized_file='/root/data/TinyStoriesV2-GPT4-valid.bin',
+                steps=200)
+    destroy_pg()
+
+
+def destroy_pg():
+    if get_pg_reduce_comm() is not None:
+        dist.destroy_process_group(get_pg_reduce_comm())
+
+    dist.destroy_process_group()
 
 
 if __name__ == "__main__":
